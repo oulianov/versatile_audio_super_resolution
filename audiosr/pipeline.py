@@ -24,7 +24,11 @@ from audiosr.utils import (
     wav_feature_extraction,
 )
 
-RECONSTRUCTION_METHODS = {"multiband_ensemble", "original_signal"}
+RECONSTRUCTION_METHODS = {
+    "multiband_ensemble",
+    "original_signal",
+    "seamless_reconstruction_soft",
+}
 LONG_AUDIO_METHODS = ("original", "track_prep")
 MEL_HOP_SAMPLES = 480
 
@@ -551,12 +555,17 @@ def assemble_original_signal_low_band(
     sampling_rate=48000,
     n_fft=2048,
     hop_length=512,
+    soft=False,
 ):
     """
     Keep original low-frequency STFT bins and generated high-frequency bins.
 
     The cutoff is a hard spectral boundary: bins below cutoff_hz come from the
     original signal, and bins at/above cutoff_hz come from generated_audio.
+
+    With soft, each generated bin's magnitude is capped, per frame and
+    channel, at the largest original magnitude in the 500 Hz below cutoff_hz.
+    Capped bins keep their phase.
     """
     try:
         cutoff = float(cutoff_hz)
@@ -651,6 +660,18 @@ def assemble_original_signal_low_band(
                 pad_mode=pad_mode,
                 return_complex=True,
             )
+            if soft:
+                reference_bins = low_bins & (freqs >= cutoff - 500)
+                ceiling = (
+                    original_stft[:, reference_bins, :].abs().amax(dim=1, keepdim=True)
+                )
+                magnitude = generated_stft[:, ~low_bins, :].abs()
+                # Bins already below the ceiling, silent ones included, keep
+                # their level.
+                gain = (
+                    ceiling / magnitude.clamp_min(torch.finfo(magnitude.dtype).tiny)
+                ).clamp_max(1)
+                generated_stft[:, ~low_bins, :] *= gain
             generated_stft[:, low_bins, :] = original_stft[:, low_bins, :]
             assembled = torch.istft(
                 generated_stft,
@@ -1112,7 +1133,8 @@ def super_resolution_long_audio(
     With reconstruction_method='original_signal', the model input is first low-passed by
     downsampling to input_lowpass_sample_rate_hz and resampling back to 48 kHz. The final
     output then uses the original signal below frequency_cutoff_hz and the generated signal
-    above it.
+    above it. 'seamless_reconstruction_soft' does the same and caps each generated bin, per
+    frame, at the loudest original bin in the 500 Hz below frequency_cutoff_hz.
     """
 
     seed_everything(int(seed))
@@ -1127,14 +1149,16 @@ def super_resolution_long_audio(
             f"Unsupported reconstruction_method={reconstruction_method!r}. "
             f"Supported methods: {sorted(RECONSTRUCTION_METHODS)}"
         )
-    if reconstruction_method == "original_signal" and frequency_cutoff_hz is None:
+    source_low_band = reconstruction_method != "multiband_ensemble"
+    if source_low_band and frequency_cutoff_hz is None:
         raise ValueError(
-            "frequency_cutoff_hz is required when reconstruction_method='original_signal'."
+            "frequency_cutoff_hz is required when "
+            f"reconstruction_method={reconstruction_method!r}."
         )
-    if reconstruction_method == "original_signal" and input_lowpass_sample_rate_hz is None:
+    if source_low_band and input_lowpass_sample_rate_hz is None:
         raise ValueError(
             "input_lowpass_sample_rate_hz is required when "
-            "reconstruction_method='original_signal'."
+            f"reconstruction_method={reconstruction_method!r}."
         )
 
     if chunk_duration_s <= overlap_duration_s:
@@ -1160,7 +1184,7 @@ def super_resolution_long_audio(
         waveform = torch.mean(waveform, dim=0, keepdim=True)
 
     original_waveform_48k = waveform.clone()
-    if reconstruction_method == "original_signal":
+    if source_low_band:
         if input_lowpass_sample_rate_hz / 2 >= frequency_cutoff_hz:
             raise ValueError(
                 "input_lowpass_sample_rate_hz must have Nyquist below "
@@ -1194,12 +1218,13 @@ def super_resolution_long_audio(
             ode_steps=ode_steps,
         )
 
-    if reconstruction_method == "original_signal":
+    if source_low_band:
         final_waveform = assemble_original_signal_low_band(
             final_waveform,
             original_waveform_48k.unsqueeze(0),
             frequency_cutoff_hz,
             sampling_rate=sr,
+            soft=reconstruction_method == "seamless_reconstruction_soft",
         )
 
     # Clamp the final output to avoid clipping

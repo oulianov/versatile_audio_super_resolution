@@ -47,6 +47,39 @@ def test_assemble_original_signal_low_band_handles_short_waveforms(
     torch.testing.assert_close(assembled, waveform, atol=1e-6, rtol=1e-5)
 
 
+def test_soft_assembly_caps_generated_bins_at_the_band_below_the_cutoff() -> None:
+    sample_rate = 48000
+    t = torch.arange(sample_rate, dtype=torch.float32) / sample_rate
+
+    def tone(frequency_hz: int, amplitude: float) -> torch.Tensor:
+        return amplitude * torch.sin(2 * torch.pi * frequency_hz * t)
+
+    # The original has content in the 500 Hz below the cutoff only in its first
+    # half.
+    original = tone(1000, 0.5) + tone(7500, 0.05) * (t < 0.5)
+    generated = tone(1000, 0.2) + tone(12000, 0.3) + tone(15000, 0.01)
+
+    assembled = pipeline.assemble_original_signal_low_band(
+        generated, original, cutoff_hz=8000, soft=True
+    )
+
+    def amplitude(signal: torch.Tensor, frequency_hz: int, part: slice) -> float:
+        segment = signal[part]
+        spectrum = torch.abs(torch.fft.rfft(segment)) * 2 / len(segment)
+        return spectrum[round(frequency_hz * len(segment) / sample_rate)].item()
+
+    first_half = slice(0, 19200)
+    second_half = slice(28800, 48000)
+    assert amplitude(assembled, 1000, first_half) == pytest.approx(0.5, rel=0.01)
+    assert amplitude(assembled, 1000, second_half) == pytest.approx(0.5, rel=0.01)
+    # Bins are capped one by one, which reshapes the window, so the capped tone
+    # lands near the reference level rather than on it.
+    assert amplitude(assembled, 12000, first_half) == pytest.approx(0.05, rel=0.5)
+    assert amplitude(assembled, 15000, first_half) == pytest.approx(0.01, rel=0.01)
+    assert amplitude(assembled, 12000, second_half) < 1e-4
+    assert amplitude(assembled, 15000, second_half) < 1e-4
+
+
 class _EchoLatentDiffusion:
     def __init__(self) -> None:
         self.chunk_lengths: list[int] = []
